@@ -82,8 +82,12 @@ open for the onion's lifetime (it's ephemeral). Behind Tor we serve plaintext
 HTTP locally — Tor is the encrypted/authenticated transport — and `baseURL`
 becomes `http://<onion>`. `get --tor`/`--socks` (and any `.onion` link) routes
 via the stdlib `socks5Dialer` (no-auth CONNECT, domain ATYP so Tor resolves).
-Tor paths are unit-tested against mocks but require a live daemon for true
-end-to-end; there's no daemon in CI here.
+Tor paths are unit-tested against mocks and have also been validated live on
+this box (tor 0.4.9.8): real ephemeral v3 onion published + open and allowlisted
+shares fetched over Tor, byte-identical. To reproduce, the daemon needs a
+control port — this box's `/etc/tor/torrc` has `ControlPort 9051` +
+`HashedControlPassword`, so run `serve --tor --tor-password <pw>` (cookie auth
+also works if the user can read Tor's cookie file).
 
 ## Conventions / gotchas
 
