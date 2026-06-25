@@ -26,18 +26,25 @@ import (
 //go:embed web/decrypt.html
 var webFS embed.FS
 
-// Server wires the HTTP handlers to a Store.
+// Server wires the HTTP handlers to a Store. secret authenticates the
+// challenges used to gate allowlisted shares (kept only in memory).
 type Server struct {
-	store *Store
+	store  *Store
+	secret []byte
 }
 
-func newServer(store *Store) *Server {
-	return &Server{store: store}
+func newServer(store *Store) (*Server, error) {
+	secret, err := newServerSecret()
+	if err != nil {
+		return nil, err
+	}
+	return &Server{store: store, secret: secret}, nil
 }
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/d/", s.handlePage)
+	mux.HandleFunc("/challenge/", s.handleChallenge)
 	mux.HandleFunc("/raw/", s.handleRaw)
 	mux.HandleFunc("/", s.handleRoot)
 	return mux
@@ -71,12 +78,63 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 	w.Write(page)
 }
 
+// handleChallenge issues a signing challenge for an allowlisted share. It does
+// not consume a download.
+func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/challenge/")
+	token := r.URL.Query().Get("t")
+	sh, err := s.store.Peek(id, token)
+	if err != nil {
+		writeShareError(w, err)
+		return
+	}
+	challenge, err := makeChallenge(s.secret, sh.ID, time.Now())
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	fmt.Fprint(w, challenge)
+}
+
+// authorized reports whether a request carries a valid challenge response from
+// an allowlisted recipient of sh.
+func (s *Server) authorized(r *http.Request, sh Share) bool {
+	q := r.URL.Query()
+	challenge, pk, sigStr := q.Get("c"), q.Get("pk"), q.Get("sig")
+	if challenge == "" || pk == "" || sigStr == "" {
+		return false
+	}
+	nonce, err := verifyChallenge(s.secret, sh.ID, challenge, time.Now())
+	if err != nil {
+		return false
+	}
+	sig, err := b64dec(sigStr)
+	if err != nil {
+		return false
+	}
+	return authorizeRecipient(sh.Recipients, pk, nonce, sig)
+}
+
 // handleRaw consumes one download and streams the ciphertext blob. This is the
-// one-time action.
+// one-time action. For allowlisted shares it first requires a valid
+// challenge-response proving the recipient holds a registered private key.
 func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/raw/")
 	token := r.URL.Query().Get("t")
-	sh, err := s.store.Claim(id, token)
+	sh, err := s.store.Peek(id, token)
+	if err != nil {
+		writeShareError(w, err)
+		return
+	}
+	if sh.restricted() && !s.authorized(r, sh) {
+		w.Header().Set("WWW-Authenticate", "SFS-Ed25519")
+		http.Error(w, "this share is restricted to specific recipients; download it with: sfs get <link> --identity <keyfile>", http.StatusUnauthorized)
+		return
+	}
+
+	sh, err = s.store.Claim(id, token)
 	if err != nil {
 		writeShareError(w, err)
 		return

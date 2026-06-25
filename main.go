@@ -11,11 +11,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -40,6 +43,10 @@ func main() {
 		err = cmdRm(os.Args[2:])
 	case "get":
 		err = cmdGet(os.Args[2:])
+	case "keygen":
+		err = cmdKeygen(os.Args[2:])
+	case "allow":
+		err = cmdAllow(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -57,11 +64,14 @@ func usage() {
 	fmt.Fprint(os.Stderr, `sfs — secure no-domain file host
 
 Usage:
-  sfs serve [--addr :8443] [--public host:port] [--data DIR] [--http]
-  sfs add <file> [--expiry 24h] [--max 1] [--host https://host:port] [--data DIR]
-  sfs ls   [--data DIR]
-  sfs rm   <id> [--data DIR]
-  sfs get  <link> [-o out] [--insecure]
+  sfs serve  [--addr :8443] [--public host:port] [--data DIR] [--http]
+             [--tor] [--tor-control host:port] [--tor-password PW]
+  sfs add    <file> [--expiry 24h] [--max 1] [--to names/keys] [--host URL] [--data DIR]
+  sfs ls     [--data DIR]
+  sfs rm     <id> [--data DIR]
+  sfs get    <link> [-o out] [--insecure] [--identity keyfile] [--tor] [--socks host:port]
+  sfs keygen [-o identityfile]
+  sfs allow  add <name> <pubkey> | ls | rm <name>   [--data DIR]
 
 Run 'sfs <command> -h' for command-specific flags.
 `)
@@ -93,6 +103,7 @@ func cmdAdd(args []string) error {
 	expiry := fs.Duration("expiry", 24*time.Hour, "how long the link stays valid (0 = never)")
 	max := fs.Int("max", 1, "maximum number of downloads (0 = unlimited)")
 	host := fs.String("host", "", "public base URL for the link (overrides stored config)")
+	to := fs.String("to", "", "restrict to comma-separated allowlist names or public keys (default: open link)")
 	pos := parseArgs(fs, args)
 	if len(pos) != 1 {
 		return errors.New("add requires exactly one <file> argument")
@@ -102,6 +113,14 @@ func cmdAdd(args []string) error {
 	store, err := openStore(*data)
 	if err != nil {
 		return err
+	}
+
+	var recipients []string
+	if *to != "" {
+		recipients, err = store.ResolveRecipients(strings.Split(*to, ","))
+		if err != nil {
+			return err
+		}
 	}
 	base := *host
 	if base == "" {
@@ -161,6 +180,7 @@ func cmdAdd(args []string) error {
 		Size:         EncryptedSize(info.Size()),
 		MaxDownloads: *max,
 		CreatedAt:    time.Now(),
+		Recipients:   recipients,
 	}
 	if *expiry > 0 {
 		sh.ExpiresAt = time.Now().Add(*expiry)
@@ -177,7 +197,11 @@ func cmdAdd(args []string) error {
 		fmt.Fprintf(os.Stderr, "expires %s\n", sh.ExpiresAt.Format(time.RFC1123))
 	}
 	fmt.Fprintf(os.Stderr, "downloads allowed: %s\n", maxLabel(*max))
-	fmt.Fprintln(os.Stderr, "send this link over a private channel — anyone holding it can fetch the file.")
+	if len(recipients) > 0 {
+		fmt.Fprintf(os.Stderr, "restricted to %d recipient key(s): download requires 'sfs get <link> --identity <keyfile>'.\n", len(recipients))
+	} else {
+		fmt.Fprintln(os.Stderr, "send this link over a private channel — anyone holding it can fetch the file.")
+	}
 	return nil
 }
 
@@ -187,11 +211,39 @@ func cmdServe(args []string) error {
 	addr := fs.String("addr", defaultAddr, "listen address")
 	public := fs.String("public", "", "public host:port used when building links (e.g. 203.0.113.5:8443)")
 	useHTTP := fs.Bool("http", false, "serve plaintext HTTP instead of HTTPS (trusted LANs only)")
+	useTor := fs.Bool("tor", false, "publish a Tor .onion via the Tor control port (implies plaintext local HTTP)")
+	torControl := fs.String("tor-control", "", "Tor control address (default 127.0.0.1:9051)")
+	torPassword := fs.String("tor-password", "", "Tor control password (default: cookie/NULL auth)")
 	parseArgs(fs, args)
 
 	store, err := openStore(*data)
 	if err != nil {
 		return err
+	}
+	srv, err := newServer(store)
+	if err != nil {
+		return err
+	}
+
+	// Tor: publish an ephemeral onion that maps to the local listener. Tor
+	// provides the transport encryption and authenticated address, so we serve
+	// plaintext HTTP locally behind it.
+	if *useTor {
+		port, err := localPort(*addr)
+		if err != nil {
+			return err
+		}
+		onion, err := publishOnion(*torControl, *torPassword, port)
+		if err != nil {
+			return err
+		}
+		defer onion.Close()
+		if err := store.SetBaseURL("http://" + onion.Address); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Tor hidden service: http://%s\n", onion.Address)
+		fmt.Fprintln(os.Stderr, "links will use this .onion; recipients fetch with 'sfs get <link> --tor'.")
+		return srv.listenAndServe(*addr, "", false)
 	}
 
 	if *public != "" {
@@ -207,7 +259,20 @@ func cmdServe(args []string) error {
 		fmt.Fprintln(os.Stderr, "note: no --public host set; 'add' will default to localhost. Set --public so links point at this machine.")
 	}
 
-	return newServer(store).listenAndServe(*addr, *public, !*useHTTP)
+	return srv.listenAndServe(*addr, *public, !*useHTTP)
+}
+
+// localPort extracts the numeric port from a listen address like ":8443".
+func localPort(addr string) (int, error) {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --addr %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return 0, fmt.Errorf("invalid port in --addr %q", addr)
+	}
+	return port, nil
 }
 
 func cmdLs(args []string) error {
@@ -264,6 +329,9 @@ func cmdGet(args []string) error {
 	fs := flag.NewFlagSet("get", flag.ExitOnError)
 	out := fs.String("o", "", "output path (default: the original filename)")
 	insecure := fs.Bool("insecure", false, "accept a self-signed TLS certificate")
+	identityPath := fs.String("identity", "", "Ed25519 identity file, required for allowlisted shares")
+	useTor := fs.Bool("tor", false, "route the download through Tor's SOCKS5 proxy")
+	socks := fs.String("socks", "", "SOCKS5 proxy address (implies Tor routing; default 127.0.0.1:9050)")
 	pos := parseArgs(fs, args)
 	if len(pos) != 1 {
 		return errors.New("get requires exactly one <link> argument")
@@ -275,13 +343,31 @@ func cmdGet(args []string) error {
 	}
 	rawURL := fmt.Sprintf("%s/raw/%s?t=%s", origin, url.PathEscape(id), url.QueryEscape(token))
 
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsClientConfig(*insecure)}}
+	transport := &http.Transport{TLSClientConfig: tlsClientConfig(*insecure)}
+	// .onion addresses are only reachable through Tor, so route automatically.
+	if *useTor || *socks != "" || strings.Contains(origin, ".onion") {
+		transport.DialContext = socks5Dialer(*socks)
+	}
+	client := &http.Client{Transport: transport}
+
 	resp, err := client.Get(rawURL)
 	if err != nil {
 		if !*insecure && strings.Contains(err.Error(), "certificate") {
 			return fmt.Errorf("%w\nthis host likely uses a self-signed certificate; re-run with --insecure", err)
 		}
 		return err
+	}
+	// Allowlisted shares answer the first request with 401; prove identity via
+	// a signed challenge and retry.
+	if resp.StatusCode == http.StatusUnauthorized {
+		resp.Body.Close()
+		if *identityPath == "" {
+			return errors.New("this share is restricted; pass --identity <keyfile> (run 'sfs keygen' to make one)")
+		}
+		resp, err = authenticatedGet(client, origin, id, token, rawURL, *identityPath)
+		if err != nil {
+			return err
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusGone {
@@ -309,6 +395,113 @@ func cmdGet(args []string) error {
 	}
 	fmt.Printf("saved %s\n", dest)
 	return nil
+}
+
+// authenticatedGet performs the challenge-response handshake for an allowlisted
+// share and returns the authorized /raw response.
+func authenticatedGet(client *http.Client, origin, id, token, rawURL, identityPath string) (*http.Response, error) {
+	priv, err := loadIdentity(identityPath)
+	if err != nil {
+		return nil, err
+	}
+	chURL := fmt.Sprintf("%s/challenge/%s?t=%s", origin, url.PathEscape(id), url.QueryEscape(token))
+	chResp, err := client.Get(chURL)
+	if err != nil {
+		return nil, err
+	}
+	defer chResp.Body.Close()
+	if chResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("could not get challenge: server returned %s", chResp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(chResp.Body, 4096))
+	if err != nil {
+		return nil, err
+	}
+	pub, sig, err := signChallenge(priv, strings.TrimSpace(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	authURL := fmt.Sprintf("%s&c=%s&pk=%s&sig=%s", rawURL,
+		url.QueryEscape(strings.TrimSpace(string(body))), url.QueryEscape(pub), url.QueryEscape(sig))
+	resp, err := client.Get(authURL)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		resp.Body.Close()
+		return nil, errors.New("server rejected this identity (not on the share's allowlist)")
+	}
+	return resp, nil
+}
+
+func cmdKeygen(args []string) error {
+	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
+	out := fs.String("o", "sfs-identity", "path to write the private identity file")
+	parseArgs(fs, args)
+	if _, err := os.Stat(*out); err == nil {
+		return fmt.Errorf("%s already exists; refusing to overwrite", *out)
+	}
+	priv, err := generateIdentity()
+	if err != nil {
+		return err
+	}
+	if err := saveIdentity(*out, priv); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "private identity written to %s — keep it secret.\n", *out)
+	fmt.Fprintln(os.Stderr, "send this public key to the operator so they can allowlist you:")
+	fmt.Println(pubB64(priv))
+	return nil
+}
+
+func cmdAllow(args []string) error {
+	fs := flag.NewFlagSet("allow", flag.ExitOnError)
+	data := dataFlag(fs)
+	pos := parseArgs(fs, args)
+	if len(pos) == 0 {
+		return errors.New("allow requires a subcommand: add <name> <pubkey> | ls | rm <name>")
+	}
+	store, err := openStore(*data)
+	if err != nil {
+		return err
+	}
+	switch pos[0] {
+	case "add":
+		if len(pos) != 3 {
+			return errors.New("usage: sfs allow add <name> <pubkey>")
+		}
+		if err := store.AllowAdd(pos[1], pos[2]); err != nil {
+			return err
+		}
+		fmt.Printf("allowlisted %s\n", pos[1])
+		return nil
+	case "rm":
+		if len(pos) != 2 {
+			return errors.New("usage: sfs allow rm <name>")
+		}
+		if err := store.AllowRemove(pos[1]); err != nil {
+			return err
+		}
+		fmt.Printf("removed %s\n", pos[1])
+		return nil
+	case "ls":
+		m, err := store.AllowList()
+		if err != nil {
+			return err
+		}
+		if len(m) == 0 {
+			fmt.Println("no recipients in allowlist")
+			return nil
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "NAME\tPUBLIC KEY")
+		for name, pub := range m {
+			fmt.Fprintf(tw, "%s\t%s\n", name, pub)
+		}
+		return tw.Flush()
+	default:
+		return fmt.Errorf("unknown allow subcommand %q", pos[0])
+	}
 }
 
 // parseLink extracts the id, token, key, and origin from a share link of the

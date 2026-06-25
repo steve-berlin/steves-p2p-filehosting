@@ -21,11 +21,13 @@ do not reverse them without asking the user:
 | File | Responsibility |
 |---|---|
 | `crypto.go` | SFS1 chunked AES-256-GCM streaming `Encrypt`/`Decrypt`, `newKey`, `EncryptedSize`. |
-| `store.go` | `Store`: JSON manifest + `config.json`, mutex-guarded, atomic writes. `Share` record. Link assembly. |
-| `server.go` | HTTP handlers (`/d/`, `/raw/`), self-signed cert auto-gen, TLS client config for `get`. Embeds `web/decrypt.html`. |
-| `web/decrypt.html` | Browser-side WebCrypto decryption. **Must mirror the SFS1 format in `crypto.go` exactly.** |
-| `main.go` | CLI dispatch: `add`, `serve`, `ls`, `rm`, `get`. |
-| `crypto_test.go` | Round-trip / wrong-key / tamper / truncation tests. |
+| `store.go` | `Store`: JSON manifest + `config.json` + `allowlist.json`, flock-guarded, atomic writes. `Share` record (incl. `Recipients`). Link assembly. |
+| `allowlist.go` | Ed25519 identities (`keygen`/load), operator allowlist store methods, stateless HMAC challenge issue/verify, signature authorization. |
+| `tor.go` | Tor control client (`publishOnion` → ADD_ONION) and a minimal SOCKS5 CONNECT dialer (`socks5Dialer`). Stdlib only. |
+| `server.go` | HTTP handlers (`/d/`, `/challenge/`, `/raw/`), self-signed cert auto-gen, in-memory challenge `secret`, TLS client config for `get`. Embeds `web/decrypt.html`. |
+| `web/decrypt.html` | Browser-side WebCrypto decryption. **Must mirror the SFS1 format in `crypto.go` exactly.** Shows a CLI hint on 401 (allowlisted). |
+| `main.go` | CLI dispatch: `add`, `serve`, `ls`, `rm`, `get`, `keygen`, `allow`. |
+| `crypto_test.go`, `allowlist_test.go`, `tor_test.go` | Round-trip/tamper/truncation; challenge round-trip/rejection; SOCKS5 handshake + control parsing. |
 
 ## SFS1 container format (the load-bearing invariant)
 
@@ -49,12 +51,39 @@ changes and handle both, or accept that old links break.
 - `GET /d/<id>?t=<token>` → `Store.Peek` (validates token/expiry/count, does NOT
   consume) → serves `decrypt.html` with a strict CSP. The page reads the key
   from `location.hash`, fetches `/raw`, decrypts locally.
-- `GET /raw/<id>?t=<token>` → `Store.Claim` (validates AND consumes one
-  download, persists counter) → streams the ciphertext with `X-Filename` /
-  `X-Content-Type` headers.
+- `GET /challenge/<id>?t=<token>` → `Store.Peek` then `makeChallenge` → returns
+  a `nonce.expiry.hmac` token. Does NOT consume a download.
+- `GET /raw/<id>?t=<token>[&c=&pk=&sig=]` → `Store.Peek`; if the share is
+  `restricted()`, require a valid challenge-response (`s.authorized`) or reply
+  401 with `WWW-Authenticate: SFS-Ed25519`; then `Store.Claim` (consumes one
+  download) → streams ciphertext with `X-Filename` / `X-Content-Type` headers.
 
 Unknown id and bad token both return 404 (don't leak which IDs exist); expired/
-exhausted returns 410.
+exhausted returns 410; allowlisted-but-unauthenticated returns 401.
+
+## Allowlist (challenge-response)
+
+`--to names/keys` on `add` records base64url Ed25519 public keys in
+`Share.Recipients`. Challenges are **stateless**: the server holds only an
+in-memory random `secret` and signs `HMAC(secret, id || nonce || expiry)`, so it
+needn't remember issued challenges (they expire in 2 min). The recipient signs
+the raw nonce; `authorizeRecipient` checks the pubkey is allowlisted (constant
+time) and `ed25519.Verify`s the signature. Restarting `serve` rotates the secret
+and invalidates outstanding challenges — harmless (clients just re-fetch one).
+Allowlisted shares are CLI-only by design; don't add private-key handling to the
+browser page.
+
+## Tor (opt-in, needs the `tor` daemon)
+
+`serve --tor` → `publishOnion` dials the Tor control port, authenticates
+(NULL/COOKIE/SAFECOOKIE, or `--tor-password`), and `ADD_ONION NEW:ED25519-V3
+Flags=DiscardPK Port=80,127.0.0.1:<localport>`. The control connection is held
+open for the onion's lifetime (it's ephemeral). Behind Tor we serve plaintext
+HTTP locally — Tor is the encrypted/authenticated transport — and `baseURL`
+becomes `http://<onion>`. `get --tor`/`--socks` (and any `.onion` link) routes
+via the stdlib `socks5Dialer` (no-auth CONNECT, domain ATYP so Tor resolves).
+Tor paths are unit-tested against mocks but require a live daemon for true
+end-to-end; there's no daemon in CI here.
 
 ## Conventions / gotchas
 
@@ -79,11 +108,15 @@ go vet ./... && go test ./... && go build -o sfs .
 
 ## Backup
 
-Remote Git backup is required for this project. The user will supply the remote
-URL; until then commits are local. Once set: `git remote add origin <url>` and
-push. Never commit `sfs-data/` or `*.pem`.
+Remote Git backup is required for this project. Remote `origin` is
+`github.com/steve-berlin/steves-p2p-filehosting` (public, AGPL-3.0). Push there
+after substantive changes. Commits are authored **solely as steve-berlin** (no
+co-author trailer) per the user's instruction. Never commit `sfs-data/` or
+`*.pem`.
 
-## Roadmap (deferred, by design)
+## Roadmap
 
-Tor hidden service / WebRTC / tunnel transports; public-key recipient allowlist;
+Done: Tor hidden-service + SOCKS5 transport (opt-in); public-key recipient
+allowlist (challenge-response). Deferred, by design: WebRTC / self-hosted tunnel
+transports; per-recipient sealing (X25519, file decryptable only by one key);
 encrypted filenames/metadata; streaming browser decrypt to disk.

@@ -28,7 +28,12 @@ type Share struct {
 	MaxDownloads int       `json:"maxDownloads"` // 0 = unlimited
 	Downloads    int       `json:"downloads"`
 	CreatedAt    time.Time `json:"createdAt"`
+	// Recipients, when non-empty, restricts the share to holders of these
+	// base64url Ed25519 public keys (challenge-response on download).
+	Recipients []string `json:"recipients,omitempty"`
 }
+
+func (s *Share) restricted() bool { return len(s.Recipients) > 0 }
 
 func (s *Share) expired(now time.Time) bool {
 	return !s.ExpiresAt.IsZero() && now.After(s.ExpiresAt)

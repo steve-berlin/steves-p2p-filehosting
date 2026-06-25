@@ -9,7 +9,7 @@
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; }
   h1 { font-size: 1.3rem; }
   button { font: inherit; padding: .6rem 1.2rem; cursor: pointer; }
-  #status { margin-top: 1rem; color: #888; }
+  #status { margin-top: 1rem; color: #888; white-space: pre-wrap; }
   .err { color: #c0392b; }
   progress { width: 100%; }
 </style>
@@ -65,6 +65,9 @@ async function download() {
 
   const resp = await fetch(`/raw/${encodeURIComponent(id)}?t=${encodeURIComponent(token)}`);
   if (resp.status === 410) return fail("This link has expired or was already used.");
+  if (resp.status === 401) return fail(
+    "This file is restricted to specific recipients. Download it with the sfs CLI:\n" +
+    "  sfs get '" + location.href + "' --identity <your-key-file>");
   if (!resp.ok) return fail("Download failed (" + resp.status + ").");
 
   const buf = new Uint8Array(await resp.arrayBuffer());
