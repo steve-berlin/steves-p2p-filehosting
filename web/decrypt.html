@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Secure download</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 32rem; margin: 4rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; }
+  button { font: inherit; padding: .6rem 1.2rem; cursor: pointer; }
+  #status { margin-top: 1rem; color: #888; }
+  .err { color: #c0392b; }
+  progress { width: 100%; }
+</style>
+</head>
+<body>
+<h1>Secure download</h1>
+<p>This file is end-to-end encrypted. The decryption key is in the link and is
+never sent to the server — your browser decrypts the file locally.</p>
+<button id="go">Download &amp; decrypt</button>
+<div id="status"></div>
+<progress id="bar" value="0" max="1" hidden></progress>
+
+<script>
+// The SFS1 container, mirrored from crypto.go:
+//   header = magic[4] | noncePrefix[8] | plaintextSize[8 big-endian]
+//   frame* = ctLen[4 big-endian] | ciphertext(ctLen)
+// Each frame is AES-256-GCM; iv = prefix||counter(4 BE); additionalData = counter(4 BE).
+const MAGIC = "SFS1";
+const CHUNK = 64 * 1024;
+const statusEl = document.getElementById("status");
+const bar = document.getElementById("bar");
+
+function fail(msg) {
+  statusEl.textContent = msg;
+  statusEl.className = "err";
+  bar.hidden = true;
+}
+
+function keyFromFragment() {
+  // location.hash looks like "#k=<base64url>"; the fragment is never sent to the server.
+  const m = /[#&]k=([^&]+)/.exec(location.hash);
+  if (!m) return null;
+  const b64 = m[1].replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(b64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+function be32(view, off) { return view.getUint32(off, false); }
+
+async function download() {
+  const rawKey = keyFromFragment();
+  if (!rawKey || rawKey.length !== 32) return fail("Missing or malformed decryption key in link.");
+
+  const id = location.pathname.replace(/^\/d\//, "");
+  const token = new URLSearchParams(location.search).get("t") || "";
+  const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["decrypt"]);
+
+  statusEl.className = "";
+  statusEl.textContent = "Downloading…";
+  bar.hidden = false;
+
+  const resp = await fetch(`/raw/${encodeURIComponent(id)}?t=${encodeURIComponent(token)}`);
+  if (resp.status === 410) return fail("This link has expired or was already used.");
+  if (!resp.ok) return fail("Download failed (" + resp.status + ").");
+
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  const view = new DataView(buf.buffer);
+
+  if (buf.length < 20 || String.fromCharCode(...buf.slice(0, 4)) !== MAGIC) {
+    return fail("File is not a valid encrypted container.");
+  }
+  const prefix = buf.slice(4, 12);
+  const size = Number(view.getBigUint64(12, false));
+  bar.max = size || 1;
+
+  const out = new Uint8Array(size);
+  let off = 20, outOff = 0, counter = 0;
+  try {
+    while (outOff < size) {
+      const ctLen = be32(view, off); off += 4;
+      const ct = buf.slice(off, off + ctLen); off += ctLen;
+      const iv = new Uint8Array(12);
+      iv.set(prefix);
+      new DataView(iv.buffer).setUint32(8, counter, false);
+      const aad = new Uint8Array(4);
+      new DataView(aad.buffer).setUint32(0, counter, false);
+      const pt = new Uint8Array(await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData: aad }, key, ct));
+      out.set(pt, outOff);
+      outOff += pt.length;
+      counter++;
+      bar.value = outOff;
+    }
+  } catch (e) {
+    return fail("Decryption failed — the file may be corrupt or the key is wrong.");
+  }
+
+  const filename = resp.headers.get("X-Filename") || "download";
+  const type = resp.headers.get("X-Content-Type") || "application/octet-stream";
+  const url = URL.createObjectURL(new Blob([out], { type }));
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+
+  bar.hidden = true;
+  statusEl.textContent = "Decrypted and saved as “" + filename + "”.";
+}
+
+document.getElementById("go").addEventListener("click", () => {
+  document.getElementById("go").disabled = true;
+  download().catch((e) => fail("Unexpected error: " + e.message));
+});
+</script>
+</body>
+</html>

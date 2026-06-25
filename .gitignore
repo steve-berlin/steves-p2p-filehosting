@@ -1,0 +1,11 @@
+# Runtime state: ciphertext blobs, manifest, config, TLS material.
+# Never commit these — they include private keys and bearer tokens.
+/sfs-data/
+*.pem
+
+# Built binary
+/sfs
+
+# Editor / OS noise
+*.swp
+.DS_Store
